@@ -20,6 +20,78 @@ from gui_agents.s3.utils.formatters import (
 
 logger = logging.getLogger("desktopenv.agent")
 
+_TERMINAL_CODE_SIGNALS = {"DONE", "FAIL"}
+
+
+def _format_code_step(step_number: int, action: str, *, multiline: bool) -> str:
+    """Format a single completed code agent step for handoff or logging."""
+    sep = "\n" if multiline else ""
+    if "```python" in action:
+        code_start = action.find("```python") + 9
+        code_end = action.find("```", code_start)
+        if code_end != -1:
+            python_code = action[code_start:code_end].strip()
+            return f"Step {step_number}: {sep}```python\n{python_code}\n```\n"
+    elif "```bash" in action:
+        code_start = action.find("```bash") + 7
+        code_end = action.find("```", code_start)
+        if code_end != -1:
+            bash_code = action[code_start:code_end].strip()
+            return f"Step {step_number}: {sep}```bash\n{bash_code}\n```\n"
+    return f"Step {step_number}: {sep}{action}\n"
+
+
+def format_code_agent_handoff(
+    code_result: Dict, *, truncate_history: bool = False
+) -> str:
+    """Format a code agent result with separate source-attributed sections."""
+    user_request = code_result.get("task_instruction", "")
+    agent_summary = code_result.get("summary", "")
+    steps_completed = code_result.get("steps_executed", 0)
+    max_steps = code_result.get("budget", 0)
+    completion_reason = code_result.get("completion_reason", "")
+    raw_history = code_result.get("execution_history") or []
+
+    completed_steps = [
+        step
+        for step in raw_history
+        if str(step.get("action", "")).strip().upper() not in _TERMINAL_CODE_SIGNALS
+    ]
+
+    lines = [
+        "CODE AGENT RESULT:",
+        f"User request: {user_request}",
+        f"Agent summary: {agent_summary}",
+        f"Steps Completed: {steps_completed}",
+        f"Max Steps: {max_steps}",
+        f"Completion Reason: {completion_reason}",
+    ]
+
+    if not completed_steps:
+        lines.append("Completed steps: None")
+        return "\n".join(lines) + "\n"
+
+    header = "Completed steps (truncated):" if truncate_history else "Completed steps:"
+    lines.append(header)
+
+    total_steps = len(completed_steps)
+    formatted_steps = []
+    for i, step in enumerate(completed_steps):
+        if truncate_history and total_steps > 5 and 3 <= i < total_steps - 2:
+            if i == 3:
+                formatted_steps.append(f"... (truncated {total_steps - 5} steps) ...\n")
+            continue
+        step_num = step.get("step", i + 1)
+        formatted_steps.append(
+            _format_code_step(
+                step_num,
+                step.get("action", ""),
+                multiline=not truncate_history,
+            )
+        )
+
+    return "\n".join(lines) + "\n" + "".join(formatted_steps)
+
 
 class Worker(BaseModule):
     def __init__(
@@ -212,87 +284,14 @@ class Worker(BaseModule):
             and self.grounding_agent.last_code_agent_result is not None
         ):
             code_result = self.grounding_agent.last_code_agent_result
-            generator_message += f"\nCODE AGENT RESULT:\n"
             generator_message += (
-                f"Task/Subtask Instruction: {code_result['task_instruction']}\n"
+                "\n"
+                + format_code_agent_handoff(code_result, truncate_history=False)
+                + "\n"
             )
-            generator_message += f"Steps Completed: {code_result['steps_executed']}\n"
-            generator_message += f"Max Steps: {code_result['budget']}\n"
-            generator_message += (
-                f"Completion Reason: {code_result['completion_reason']}\n"
+            log_message = "\n" + format_code_agent_handoff(
+                code_result, truncate_history=True
             )
-            generator_message += f"Summary: {code_result['summary']}\n"
-            if code_result["execution_history"]:
-                generator_message += f"Execution History:\n"
-                for i, step in enumerate(code_result["execution_history"]):
-                    action = step["action"]
-                    # Format code snippets with proper backticks
-                    if "```python" in action:
-                        # Extract Python code and format it
-                        code_start = action.find("```python") + 9
-                        code_end = action.find("```", code_start)
-                        if code_end != -1:
-                            python_code = action[code_start:code_end].strip()
-                            generator_message += (
-                                f"Step {i+1}: \n```python\n{python_code}\n```\n"
-                            )
-                        else:
-                            generator_message += f"Step {i+1}: \n{action}\n"
-                    elif "```bash" in action:
-                        # Extract Bash code and format it
-                        code_start = action.find("```bash") + 7
-                        code_end = action.find("```", code_start)
-                        if code_end != -1:
-                            bash_code = action[code_start:code_end].strip()
-                            generator_message += (
-                                f"Step {i+1}: \n```bash\n{bash_code}\n```\n"
-                            )
-                        else:
-                            generator_message += f"Step {i+1}: \n{action}\n"
-                    else:
-                        generator_message += f"Step {i+1}: \n{action}\n"
-            generator_message += "\n"
-
-            # Log the code agent result section for debugging (truncated execution history)
-            log_message = f"\nCODE AGENT RESULT:\n"
-            log_message += (
-                f"Task/Subtask Instruction: {code_result['task_instruction']}\n"
-            )
-            log_message += f"Steps Completed: {code_result['steps_executed']}\n"
-            log_message += f"Max Steps: {code_result['budget']}\n"
-            log_message += f"Completion Reason: {code_result['completion_reason']}\n"
-            log_message += f"Summary: {code_result['summary']}\n"
-            if code_result["execution_history"]:
-                log_message += f"Execution History (truncated):\n"
-                # Only log first 3 steps and last 2 steps to keep logs manageable
-                total_steps = len(code_result["execution_history"])
-                for i, step in enumerate(code_result["execution_history"]):
-                    if i < 3 or i >= total_steps - 2:  # First 3 and last 2 steps
-                        action = step["action"]
-                        if "```python" in action:
-                            code_start = action.find("```python") + 9
-                            code_end = action.find("```", code_start)
-                            if code_end != -1:
-                                python_code = action[code_start:code_end].strip()
-                                log_message += (
-                                    f"Step {i+1}: ```python\n{python_code}\n```\n"
-                                )
-                            else:
-                                log_message += f"Step {i+1}: {action}\n"
-                        elif "```bash" in action:
-                            code_start = action.find("```bash") + 7
-                            code_end = action.find("```", code_start)
-                            if code_end != -1:
-                                bash_code = action[code_start:code_end].strip()
-                                log_message += (
-                                    f"Step {i+1}: ```bash\n{bash_code}\n```\n"
-                                )
-                            else:
-                                log_message += f"Step {i+1}: {action}\n"
-                        else:
-                            log_message += f"Step {i+1}: {action}\n"
-                    elif i == 3 and total_steps > 5:
-                        log_message += f"... (truncated {total_steps - 5} steps) ...\n"
 
             logger.info(
                 f"WORKER_CODE_AGENT_RESULT_SECTION - Step {self.turn_count + 1}: Code agent result added to generator message:\n{log_message}"
